@@ -1,0 +1,400 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+// ==================== ENUMS ====================
+
+enum DeviceRole {
+  PARENT
+  CHILD
+}
+
+enum LimitType {
+  TOTAL_TIME
+  INDIVIDUAL_TIME
+  DOWNTIME
+}
+
+enum DayPreset {
+  EVERY_DAY
+  MON_TO_FRI
+  SAT_AND_SUN
+  CUSTOMIZE
+}
+
+enum RequestType {
+  APP_INSTALL
+  APP_UNINSTALL
+  APP_ACCESS
+  WEBSITE_ACCESS
+}
+
+enum SafeBrowsingAction {
+  ALLOWED
+  BLOCKED
+  FLAGGED
+}
+
+enum WebsiteRuleType {
+  BLOCK
+  ALLOW
+}
+
+enum RequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  EXPIRED
+  COMPLETED
+}
+
+enum ApprovalType {
+  TEMPORARY
+  PERMANENT
+}
+
+enum AppManagementMode {
+  ALLOW_ALL
+  APPROVAL_REQUIRED
+  BLOCK_ALL
+}
+
+// ==================== MODELS ====================
+
+// Central registry to enforce: 1 Physical Device = Only 1 App Role (Parent OR Child)
+model DeviceRegistry {
+  id          String     @id @default(uuid())
+  hardwareId  String     @unique
+  role        DeviceRole
+  deviceModel String?
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+}
+
+model Parent {
+  id           String        @id @default(uuid())
+  email        String        @unique
+  name         String?       // Parent's display name
+  password     String?
+  googleId     String?       @unique
+  authProvider    String        @default("LOCAL")
+  fcmToken        String?       @unique // To send alerts/notifications to Parent's phone
+  activeSessionId String?       // Enforces single active parent session across web & mobile
+  createdAt       DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+
+  devices      ChildDevice[]
+}
+
+model ChildDevice {
+  id                 String              @id @default(uuid())
+  hardwareId         String              @unique
+  sessionToken       String?             @unique
+  deviceName         String
+  deviceModel        String?
+  osVersion          String?             // Helpful for handling Android/iOS permission differences
+  fcmToken           String?             @unique
+  isActive             Boolean             @default(true)
+  isLocked             Boolean             @default(false) // Instant remote lock/unlock feature
+  lockPin              String?             // Parent-configured 4-6 digit PIN to unlock child device
+  isInternetBlocked    Boolean             @default(false) // Remote internet kill-switch
+  preventGalleryDelete Boolean             @default(true)  // Prevent child from deleting gallery photos
+  permissionsGranted   Boolean             @default(false) // True once all child permissions granted
+  allowAppInstall    Boolean             @default(false) // Controls whether child can install new apps
+  allowUninstall     Boolean             @default(false) // Controls whether child can uninstall apps
+  installMode        AppManagementMode   @default(BLOCK_ALL)
+  uninstallMode      AppManagementMode   @default(BLOCK_ALL)
+  isDeviceOwner      Boolean             @default(false) // True when provisioned via DevicePolicyManager
+  installUnlockUntil DateTime?           // Temporary window until app installation is allowed
+  batteryLevel       Int?                // Track child's battery percentage
+  isCharging         Boolean             @default(false)
+  networkType        String?             // "WIFI" | "MOBILE_DATA" | "OFFLINE"
+  lastLatitude       Float?              // Last known GPS latitude
+  lastLongitude      Float?              // Last known GPS longitude
+  lastSyncedAt       DateTime?           // Check if child device is online or offline
+  parentId           String
+  parent             Parent              @relation(fields: [parentId], references: [id], onDelete: Cascade)
+
+  apps               ChildApp[]
+  appLimitRules      AppLimitRule[]
+  usageSessions      AppUsageSession[]
+  permissionRequests PermissionRequest[]
+  safeBrowsingConfig SafeBrowsingConfig?
+  websiteRules       WebsiteRule[]
+  browsingHistory    BrowsingHistory[]
+  galleryPhotos       ChildGalleryPhoto[]
+  geofencePlaces      GeofencePlace[]
+  remoteMediaSessions RemoteMediaSession[]
+  notificationLogs    ChildNotificationLog[]
+  callLogs            ChildCallLog[]
+  smsLogs             ChildSmsLog[]
+
+  createdAt           DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
+
+  @@index([parentId])
+}
+
+model ChildApp {
+  id              String      @id @default(uuid())
+  childDeviceId   String
+  childDevice     ChildDevice @relation(fields: [childDeviceId], references: [id], onDelete: Cascade)
+  packageName     String
+  appName         String
+  appIconUrl      String?     // Store icon URL or base64 reference for Parent UI
+  isSystemApp     Boolean     @default(false)
+  isEmergencyApp  Boolean     @default(false) // Emergency/dialer/essential system app flag
+  isInstalled          Boolean     @default(true)
+  isBlocked            Boolean     @default(true)  // Default blocked for non-exempt apps
+  isAlwaysAllowed      Boolean     @default(false) // Always allowed even during lock/downtime
+  temporaryUnlockUntil DateTime?   // Temporary access expiration timestamp; restores BLOCK when expired
+  uninstallUnlockUntil DateTime?   // Temporary 10-min window when Parent approves APP_UNINSTALL for this package
+  installedAt          DateTime    @default(now())
+  uninstalledAt   DateTime?
+  updatedAt       DateTime    @updatedAt
+
+  @@unique([childDeviceId, packageName])
+  @@index([childDeviceId, isInstalled])
+}
+
+model AppUsageSession {
+  id              String      @id @default(uuid())
+  childDeviceId   String
+  childDevice     ChildDevice @relation(fields: [childDeviceId], references: [id], onDelete: Cascade)
+  packageName     String
+  startTime       DateTime
+  endTime         DateTime
+  durationMinutes Int
+  date            String      // Stored as "YYYY-MM-DD" for fast date-based filtering
+  createdAt       DateTime    @default(now())
+
+  @@unique([childDeviceId, packageName, startTime])
+  @@index([childDeviceId, packageName, date])
+}
+
+model AppLimitRule {
+  id                   String      @id @default(uuid())
+  childDeviceId        String
+  childDevice          ChildDevice @relation(fields: [childDeviceId], references: [id], onDelete: Cascade)
+  remark               String?
+  limitType            LimitType   @default(TOTAL_TIME)
+  dayPreset            DayPreset   @default(EVERY_DAY)
+  customDays           String[]    @default([])
+  totalMinutes         Int         @default(60)
+  individualLimits     Json        @default("{}")
+  downtimeStart        String?
+  downtimeEnd          String?
+  geofenceEnabled      Boolean     @default(false)
+  geofenceName         String?
+  geofenceAddress      String?
+  geofenceMapUrl       String?
+  geofenceLatitude     Float?      // Required to calculate geofence center
+  geofenceLongitude    Float?      // Required to calculate geofence center
+  geofenceRadiusMeters Int         @default(200)
+  targetPackages       String[]    @default([])
+  isActive             Boolean     @default(true)
+  createdAt            DateTime    @default(now())
+  updatedAt            DateTime    @updatedAt
+
+  @@index([childDeviceId, isActive])
+}
+
+model PermissionRequest {
+  id                      String        @id @default(uuid())
+  childDeviceId           String
+  childDevice             ChildDevice   @relation(fields: [childDeviceId], references: [id], onDelete: Cascade)
+  type                    RequestType
+  packageName             String?
+  appName                 String?
+  reason                  String?
+  status                  RequestStatus @default(PENDING)
+  approvalType            ApprovalType? // TEMPORARY (15m, 30m, 60m, 120m) or PERMANENT (moves to Always Allowed)
+  approvedDurationMinutes Int?          // Duration in minutes when approvalType == TEMPORARY
+  expiresAt               DateTime?     // When temporary access expires and restores BLOCK policy
+  respondedAt             DateTime?
+  parentNote              String?       // Optional note from Parent when approving/rejecting (shown in history)
+  createdAt               DateTime      @default(now())
+  updatedAt               DateTime      @updatedAt
+
+  @@index([childDeviceId, status])
+  @@index([childDeviceId, packageName, status])
+}
+
+model SafeBrowsingConfig {
+  id                        String                 @id @default(uuid())
+  childDeviceId             String                 @unique
+  childDevice               ChildDevice            @relation(fields: [childDeviceId], references: [id], onDelete: Cascade)
+  safeSearchEnabled         Boolean                @default(true)
+  blockAdult                Boolean                @default(true)
+  blockGambling             Boolean                @default(true)
+  blockMalware              Boolean                @default(true)
+  blockPhishing             Boolean                @default(true)
+  blockSocialMedia          Boolean                @default(false)
+  externalBrowserProtection Boolean                @default(true)
+  blockExternalBrowsers     Boolean                @default(false)
+  blockIncognitoAndDoh      Boolean                @default(true)
+  blockVpnsAndProxies       Boolean                @default(true)
+  dnsProvider               String                 @default("POWERDNS_DOH")
+  dohEndpoint               String?                // ISP PowerDNS DoH endpoint (e.g. https://dns.isp.local/dns-query)
+  dotHostname               String?                // PowerDNS DoT hostname for Android Private DNS
+  createdAt                 DateTime               @default(now())
+  updatedAt                 DateTime               @updatedAt
+}
+
+model WebsiteRule {
+  id            String          @id @default(uuid())
+  childDeviceId String
+  childDevice   ChildDevice     @relation(fields: [childDeviceId], references: [id], onDelete: Cascade)
+  domain        String
+  ruleType      WebsiteRuleType @default(BLOCK)
+  category      String?         @default("CUSTOM")
+  isActive      Boolean         @default(true)
+  expiresAt     DateTime?       // Temporary approval window; rule is ignored once expired
+  createdAt     DateTime        @default(now())
+  updatedAt     DateTime        @updatedAt
+
+  @@unique([childDeviceId, domain])
+  @@index([childDeviceId, ruleType, isActive])
+}
+
+model BrowsingHistory {
+  id            String             @id @default(uuid())
+  childDeviceId String
+  childDevice   ChildDevice        @relation(fields: [childDeviceId], references: [id], onDelete: Cascade)
+  url           String
+  domain        String
+  title         String?
+  browserApp    String             @default("com.safebrowser")
+  action        SafeBrowsingAction @default(ALLOWED)
+  category      String?
+  blockReason   String?            // Why the visit was blocked/flagged (rule, category, DNS, whitelist-only)
+  visitedAt     DateTime           @default(now())
+
+  @@index([childDeviceId, visitedAt])
+  @@index([childDeviceId, action])
+}
+
+model ChildGalleryPhoto {
+  id              String      @id @default(uuid())
+  childDeviceId   String
+  childDevice     ChildDevice @relation(fields: [childDeviceId], references: [id], onDelete: Cascade)
+  mediaId         String
+  mediaType       String      @default("IMAGE")
+  mimeType        String      @default("image/jpeg")
+  filename        String
+  takenAt         BigInt      @default(0)
+  width           Int         @default(0)
+  height          Int         @default(0)
+  durationMs      Int         @default(0)
+  fileSize        Int         @default(0)
+  thumbnailBase64 String
+  highResBase64   String?
+  filePath        String?
+  pendingDelete   Boolean     @default(false)
+  deletedAt       DateTime?
+  createdAt       DateTime    @default(now())
+  updatedAt       DateTime    @updatedAt
+
+  @@unique([childDeviceId, mediaId])
+  @@index([childDeviceId, deletedAt, takenAt])
+}
+
+model GeofencePlace {
+  id            String      @id @default(uuid())
+  childDeviceId String
+  childDevice   ChildDevice @relation(fields: [childDeviceId], references: [id], onDelete: Cascade)
+  name          String
+  address       String?
+  latitude      Float
+  longitude     Float
+  radiusMeters  Int         @default(200)
+  mapUrl        String?
+  createdAt     DateTime    @default(now())
+  updatedAt     DateTime    @updatedAt
+
+  @@index([childDeviceId, createdAt])
+}
+
+enum RemoteMediaType {
+  REMOTE_CAMERA
+  SCREEN_MIRRORING
+  ONE_WAY_AUDIO
+}
+
+enum RemoteMediaStatus {
+  REQUESTED
+  ACTIVE
+  ENDED
+  FAILED
+}
+
+model RemoteMediaSession {
+  id                String            @id @default(uuid())
+  childDeviceId     String
+  childDevice       ChildDevice       @relation(fields: [childDeviceId], references: [id], onDelete: Cascade)
+  parentId          String
+  type              RemoteMediaType
+  cameraFacing      String            @default("BACK") // "BACK" | "FRONT"
+  status            RemoteMediaStatus @default(REQUESTED)
+  framesCount       Int               @default(0)
+  lastSnapshotBase64 String?
+  errorMessage      String?
+  startedAt         DateTime          @default(now())
+  endedAt           DateTime?
+  createdAt         DateTime          @default(now())
+  updatedAt         DateTime          @updatedAt
+
+  @@index([childDeviceId, type, createdAt])
+  @@index([parentId, createdAt])
+}
+
+model ChildNotificationLog {
+  id            String      @id @default(uuid())
+  childDeviceId String
+  childDevice   ChildDevice @relation(fields: [childDeviceId], references: [id], onDelete: Cascade)
+  packageName   String
+  appName       String
+  title         String?
+  text          String?
+  postedAt      DateTime
+  createdAt     DateTime    @default(now())
+
+  @@unique([childDeviceId, packageName, postedAt])
+  @@index([childDeviceId, postedAt])
+}
+
+model ChildCallLog {
+  id              String      @id @default(uuid())
+  childDeviceId   String
+  childDevice     ChildDevice @relation(fields: [childDeviceId], references: [id], onDelete: Cascade)
+  phoneNumber     String
+  contactName     String?
+  callType        String      @default("INCOMING") // INCOMING | OUTGOING | MISSED | REJECTED
+  durationSeconds Int         @default(0)
+  calledAt        DateTime
+  createdAt       DateTime    @default(now())
+
+  @@unique([childDeviceId, phoneNumber, calledAt])
+  @@index([childDeviceId, calledAt])
+}
+
+model ChildSmsLog {
+  id            String      @id @default(uuid())
+  childDeviceId String
+  childDevice   ChildDevice @relation(fields: [childDeviceId], references: [id], onDelete: Cascade)
+  address       String
+  contactName   String?
+  body          String
+  smsType       String      @default("INBOX") // INBOX | SENT
+  receivedAt    DateTime
+  createdAt     DateTime    @default(now())
+
+  @@unique([childDeviceId, address, receivedAt])
+  @@index([childDeviceId, receivedAt])
+}
